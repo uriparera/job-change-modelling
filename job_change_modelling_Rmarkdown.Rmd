@@ -1,0 +1,1251 @@
+---
+title: "Assignment 2"
+author: "Antoni Lopera Barril & Oriol Parera Cuscó"
+date: "2025-12-15"
+output:
+  word_document: default
+  html_document: default
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = T,       # hide code
+  message = F,    # hide messages
+  warning = F,    # hide warnings
+  results = 'markup',    # hide text output (keep plots)  
+  fig.width = 5,
+  fig.height = 5,
+  out.width = "60%",
+  fig.align = "center",
+  fig.show = "hold"
+)
+```
+
+```{r, include=FALSE}
+library(readr)
+library(tidyverse)
+library(dplyr)
+library(car)
+library(caret)
+library(mice)
+library(corrplot)
+library(chemometrics)
+library(FactoMineR)
+library(lmtest)
+library(MASS)
+library(naniar)
+library(ggplot2)
+library(visdat)
+library("ROCR")
+library(cvAUC)
+library(ResourceSelection)
+library(DescTools)
+library(effects)
+```
+
+# Introduction
+
+The ability to identify high-potential talent from training programs is critical when a company wants strategic advantage for reducing recruitment costs and optimizing resource allocation, such as time and money. This project uses a human resources data set to analyze candidate demographics education, and career, to predict the probability of an individual seeking a job change. 
+
+To achieve this, a methodological approach is employed. It starts with rigorous data preparation, cleaning, and error and outlier detection, to ensure the integrity of the analysis. Then, the modelling process incorporates in steps quantitative variables, factor main effects, and second-order interactions between observation variables. Evaluation of the final model is conducted using key performance indicators such as the confusion matrix and the ROC curve, to provide a robust assessment of the employee decision-making.
+
+# Data preparation
+
+The data set for this project consists of 19158 observations and 14 variables, initially. From the 14 variables, 4 are numerical and 10 are character type variables before any transformation or filter is applied. The goal in this section will be to assess whether the data set is consistent, coherent, and thus useful for modelling purposes.
+
+```{r}
+rm(list=ls())
+data <- read_csv("aug_train.csv")
+glimpse(data)
+```
+
+## Duplicate and Irrelevant Observations Detection
+
+First, checking the enrollee_id, there are 0 cases with this attribute repeated. However, there are 49 duplicated cases with the same values in all the variables but different enrollee_id. At the sight of this, the decision is to keep all observations, because bearing in mind the nature of the data set, it is possible that two different people give the exact same answers. 
+
+```{r}
+length(which(duplicated(data[,1])))
+
+dup_logical <- duplicated(data[,-1])
+table(dup_logical) # how many TRUE/FALSE
+which(dup_logical) # row numbers that are duplicates
+```
+
+## Structural Errors detection
+
+#### Variable naming
+
+Despite not being critical for the results, spelling errors might lead to confusions or writing errors. There is one obvious spelling error: "relevent_experience" should be "relevant_experience".
+
+```{r}
+names(data)[names(data) == "relevent_experience"] <- "relevant_experience"
+
+data$relevant_experience <- ifelse(
+  data$relevant_experience == "Has relevent experience",
+  "Has relevant experience",
+  "No relevant experience"
+)
+```
+
+#### Factor level reordering and normalization
+
+The original company_size levels were inconsistent and out of order, for example "10/49" appeared before "50-99", and "100-500" overlapped with other ranges. The change reorganized and standardized the levels in a logical, ascending order: <10, 10-49, 50-99, 100-499, 500-999, 1000-4999, 5000-9999, 10000+.
+
+```{r}
+data$company_size[data$company_size == "10/49"] <- "10-49"
+data$company_size[data$company_size == "100-500"] <- "100-499"
+
+levels_order <- c("<10", "10-49", "50-99", "100-499", "500-999",
+                  "1000-4999", "5000-9999", "10000+")
+data$company_size <- factor(data$company_size, levels = levels_order)
+
+table(data$company_size)
+```
+
+### Logical consistency between variables
+
+Between the variables experience and relevant_experience, a logical inconsistency arises: it is problematic because a person with 0 years of experience (<1 converted to 0) cannot have relevant experience, yet the data shows relevant_experience = "Has relevant experience", creating a logical contradiction. There are 164 observations in the dataset that exhibit this logical contradiction.
+
+```{r}
+idx_inconsistent_experience <- which(data$experience == "<1" & data$relevant_experience == "Has relevant experience")
+
+length(idx_inconsistent_experience)
+```
+
+Other inconsistencies appear between education_level and major_discipline variables. There are some candidates whose education level is High School and Primary School, but still have a major discipline, which is not possible because they do not have a major. Thus, this cases will be directly set to 'No Major'.
+
+```{r}
+# Rows with major but should not have a major 
+idx_expected_no_major <- which(data$education_level %in% c('High School', 'Primary School') 
+                               & is.na(data$major_discipline))
+length(idx_expected_no_major)
+
+# Rows with no major but should have a major because of education level
+idx_error_major <- which(!data$education_level %in% c('High School', 'Primary School') 
+                         & data$major_discipline == 'No Major' )
+length(idx_error_major)
+```
+
+Please do note that all these modifications will be made during the imputation part and not now to not influence the descriptive variable analysis section.
+
+#### Error handling
+
+As we have detected and marked all errors that are inherent in the data set, now the number of incorrections per column (variable) and row (observation) can be computed to be later included in the data quality report.
+
+```{r}
+error_matrix <- matrix(FALSE, nrow = nrow(data), ncol = ncol(data))
+colnames(error_matrix) <- colnames(data)
+df_error <- as.data.frame(error_matrix)
+
+df_error$experience[idx_inconsistent_experience] <- TRUE
+df_error$relevant_experience[idx_inconsistent_experience] <- TRUE
+
+df_error$major_discipline[idx_error_major] <- TRUE
+df_error$education_level[idx_error_major] <- TRUE
+
+df_error$major_discipline[idx_expected_no_major] <- TRUE
+df_error$education_level[idx_expected_no_major] <- TRUE
+
+errors_per_variable <- colSums(df_error)
+errors_per_variable
+
+data$countErrors <- rowSums(df_error)
+```
+
+## Data Type Checking and Transformations
+
+In order for data and results to be analysed and validated, it is mandatory that our data is either numerical or factors with understandable levels. In order to do so, categorical variables are set to factors and their levels will have to be assessed individually and possibly transformed so as to make them readable and usable.
+
+```{r}
+numeric_df <- data[, sapply(data, is.numeric)]
+character_df <- data[, sapply(data, function(x) is.character(x) | is.factor(x))] 
+
+# convert everything to factors except for numeric
+character_df <- character_df %>%
+  mutate(across(everything(), as.factor))
+data <- cbind(numeric_df, character_df)
+
+glimpse(data)  # target is our response variable
+```
+
+We see that there are variables with too many levels, which is not workable and applicable for a model. Thus, we will try to group some levels from experience, company_size, company_type and last_new_job, since these are the variables with more levels. Additionally, variable city will be ignored now because it has too many levels but it can definitely not be reduced.
+
+```{r}
+for (ii in 1:ncol(character_df)) {
+  cat(names(character_df)[ii], ":", nlevels(character_df[[ii]]), "\n")
+}
+```
+
+Apart from that, the city variable has no value when it comes to predicting. It has too many levels and using it would only increase over-fitting of the model. Because of that, it will be removed. Additionally, since enrollee_id is the identification of each candidate, it will be used as row name and dropped from the data set. 
+
+```{r}
+rownames(data) <- data$enrollee_id
+data <- data[,-c(1,6)]
+```
+
+
+#### Levels of experience
+
+Experience tells us the number of years an enrollee has, therefore, the clear solution for this variable is to convert it to a discrete numerical variable, as it would be more natural. Beforehand, level "<1" is to be converted to "0", as we want integer numbers, and level ">20" will be set to NA and later imputed. This is because we can not arbitrarily set it to "21", for instance, as a 17 \% of the observations belong to the category ">20" and it would not be adequate. Furthermore, generalizing this entire category to a single numerical value of '21' does not make sense because we would be assigning the same numerical weight to all years of experience greater than 21. For instance, a person who has worked for 35 years would be treated numerically the same as a person who has worked for 25 years. This lack of differentiation would inaccurately compress a wide range of highly experienced individuals into a single, arbitrary point, which would not be adequate for the modeling process
+
+An alternative for modelling purposes, would be to just keep the variable as it was and do not work with its numerical version, as the imputation process will probably not result useful nor realistic. Consequently, instead of a numeric conversion, we will try regroup observations and keep it as a new factor. The new levels are defined as follows: "None" for 0 years of experience, "Very Low" for 1 or 2 years of experience, "Low" between 3 and 5, "Medium" from 6 to 10, "High" for 11 to 20, and "Very High" for more than 20 years.
+
+```{r}
+table(data$experience)
+barplot(table(data$experience))
+length(which(data$experience==">20"))/nrow(data) * 100
+
+data$experience <- factor(
+  data$experience,
+  levels = c("<1","1","2","3","4","5","6","7","8","9","10",
+             "11","12","13","14","15","16","17","18","19","20",">20"),
+  labels = c("None","Very Low","Very Low","Low","Low",
+             "Low","Medium","Medium","Medium","Medium","Medium",
+             "High","High","High","High","High","High","High","High","High","High","Very High")
+)
+table(data$experience)
+barplot(table(data$experience))
+```
+
+#### Levels of company_size
+
+Given that we have 8 levels of company sizes and it might be excessive for the modelling, we will try to regroup the current groups into less but larger ones. The new distribution will consist of 4 groups: "Small" for companies from 1 to 99 employees; "Medium" for 100 to 999; "Large" between 1000 and 9999 ; and "Very Large" for more than 10000 employees.
+
+```{r}
+table(data$company_size)
+barplot(table(data$company_size))
+
+data$company_size <- factor(data$company_size,
+                            levels= c("<10", "10-49", "50-99", "100-499", "500-999", "1000-4999", "5000-9999", "10000+"),labels=c("Small","Small","Small","Medium","Medium","Large","Large","Very Large")
+)
+
+table(data$company_size)
+barplot(table(data$company_size))
+```
+
+#### Levels of company_type
+
+This factor currently has 6 levels, and for the moment it should be left as it is, because 6 levels can be handled by the model and in case some groups do not affect significantly the model accuracy, they can be joined with the "Other" class during the model refinement and we will be already working with less levels.
+
+```{r}
+table(data$company_type)
+barplot(table(data$company_type))
+```
+
+#### Levels of last_new_job
+
+Variable last_new_job is similar to experience. It has 5 levels and is defined as a factor but in essence it is a discrete numerical variable. Nonetheless, it is pointless to convert it to numerical because we do not have enough information in it due to the category ">4", which includes a wide range of possible counts. An alternative for modelling purposes, would be to just keep the variable as it was and do not work with its numerical version. Additionally, it only has 5 levels so it is definitely handleable by the model.
+
+```{r}
+table(data$last_new_job)
+barplot(table(data$last_new_job))
+length(which(data$last_new_job==">4"))/nrow(data) * 100
+```
+
+# Explanatory Univariate Analysis 
+
+## Missing Values Overview
+
+With the data set previously cleaned and transformed, we can now address the problem of missing data and inconsistent or incorrect values.
+
+To start with, let us count the number of missing values in each column. There are 19158 total rows, from which 9517 (a 49.68\%) are complete without missing value or NA. It is worth noting that all lost values are held by categorical variables, thus numerical imputation will not be necessary.
+
+```{r}
+variable_NAs <- colSums(sapply(data,is.na)) # only categorical variables have lost values
+sort(variable_NAs,decreasing=T)
+n_total <- nrow(data)
+n_complete <- sum(complete.cases(data[,c(1:12)])); n_complete
+n_any_missing <- n_total - n_complete; n_any_missing  
+
+# cat("Total rows:", n_total, "\n")
+# cat("Complete cases:", n_complete, "(", round(100*n_complete/n_total,2), "%)\n")
+# cat("Rows with at least one missing value:", n_any_missing, "(", round(100*n_any_missing/n_total,2), "%)\n")
+```
+
+Next, we may want to check the rows that contain this missing values and try to get an insight on why it might be happening that there is so much missing information. In most extreme cases, there are 53 rows with 6 NA's, and 3602 rows with 1 NA, without including all intermediate situations. The next matter to assess is what do these observations have in common.
+
+```{r}
+data$countNA <- rowSums(sapply(data[,c(1:3,5:13)],is.na))
+table(data$countNA)
+idx_max_NAs <- which(data$countNA==max(data$countNA))
+data[idx_max_NAs,]
+```
+
+In order to do so, we might use the function \texttt{gg\_miss\_upset} from the \texttt{ggplot} library. Looking at the barplot for the number of lost values per each column, we see the most NA's are contained in company_type and company_size, and the less in experience. 
+
+It is observed that the most common patterns is to lack of company type and size together. This can be set as a new category called "undefined", instead of considering it an error. There are 5360 cases in which this happens, 193 of which have no value for last_new_job, and 1013 with little to no experience. What we will consider an error are the cases in which only one of the two company-related attributes are missing.
+
+Furthermore, another issue is the case when gender is the only missing value of the row. That happens in 4508 cases and it will not be taken as a value to impute, but as the candidate not wanting to specify its gender for its own reasons. "undefined" will be used again to denote this cases. 
+
+```{r}
+df_missing_vars <- data[, colSums(is.na(data[,c(1:12)])) > 0]
+# Barplot: missing per variable
+# gg_miss_var(df_missing_vars) # variable-wise counts
+# Upset-style: combinations of missingness
+gg_miss_upset(df_missing_vars)
+```
+
+## Categorical Variables
+
+#### Variable 1: gender
+
+Gender is the variable that informs about the gender of the candidate. Composed of 3 levels, "Female", "Male", and "Other", it is not balanced among its categories, as there is a clear predominance of "Male" in the sample and the other two are not well represented. Additionally, it has 4508 (23.53 \% of the total observations) missing values, but it will be later tackled with a new level "undefined", included for those people who did not answer this field.
+
+```{r}
+summary(data$gender)
+length(which(sapply(data$gender,is.na))) / nrow(data) * 100
+barplot(table(data$gender))
+```
+
+
+#### Variable 2: relevant_experience
+
+This is a factor variable with 2 levels, "Has relevant experience" and "No relevant experience". It does not contain missing values and there is a considerable amount of rows in each category, with most observations having relevant experience.
+
+```{r}
+summary(data$relevant_experience)
+barplot(table(data$relevant_experience))
+```
+
+#### Variable 3: enrolled_university
+
+This is a categorical variable also converted into factor with 3 levels: "Full time course", "no_enrollment", and "Part time course". Most candidates are not enrolled in any course, and it is not evenly distributed but all groups can be used. It contains 386 NA's.
+
+```{r}
+summary(data$enrolled_university)
+barplot(table(data$enrolled_university))
+```
+
+#### Variable 4: education_level
+
+This is expressed as a factor variable that has 5 levels, "Graduate", "High School", "Masters", "Phd", "Primary School", and 460 NA's. The predominant education level is "Graduate" and low frequencies are observed for "Phd" and "Primary School". 
+
+```{r}
+summary(data$education_level)
+barplot(table(data$education_level))
+```
+
+#### Variable 5: major_discipline
+
+This variable expresses the education major of the candidate. It has 7 levels: "Arts", "Business Degree", "Humanities", "No Major", "Other", and "STEM", being the former one the only being well represented with a 88.6\%, and a total of 2813 lost values. Given the low frequency observed for the rest of the levels, these will be collapsed into a new category "Non-STEM". After doing so, the distribution becomes better more readable.
+
+```{r}
+summary(data$major_discipline)
+prop.table(table(data$major_discipline))
+barplot(table(data$major_discipline))
+
+data$major_discipline <- as.character(data$major_discipline)
+data$major_discipline[! data$major_discipline %in% c("STEM","No Major")] <- "Non-STEM"
+data$major_discipline <- factor(data$major_discipline)
+
+summary(data$major_discipline)
+barplot(table(data$major_discipline))
+```
+
+#### Variable 6: experience
+
+Experience is a variable with discrete nature, as it is the number of years of previous experience, but it is presented as a factor with initially 21 levels and transformed into 5 levels: "None", "Very Low", "Low", "Medium", "High", and "Very High". All levels are well-represented, and it shows 65 NA's.
+
+```{r}
+summary(data$experience)
+barplot(table(data$experience))
+```
+
+#### Variable 7: company_size
+
+This variable describes the number of employers in the candidate's company, in case they are employed. It has 4 levels, converted from initially 8, and these are "Small", "Medium", "Large", and "Very Large", having even observations in each group. It initially contains 5938 NA's. To reduce this huge number of lost values, a new category will be added, "undefined", for those candidates whose answer to company-related questions were missing. 
+
+```{r}
+summary(data$company_size)
+barplot(table(data$company_size))
+```
+
+#### Variable 8: company_type
+
+This variable informs about the type of business the candidate is employed in, if any. It had 6140 NA's and 6 levels: "Early Stage Startup", "Funded Startup", "NGO", "Other", "Public Sector", and "Pvt Ltd". The value that might be too underrepresented is "Other", but it can not be collapsed into any other group. Similarly than for company_size, missing values in company_type that appear together will be imputed to "undefined".
+
+```{r}
+summary(data$company_type)
+barplot(table(data$company_type))
+```
+
+#### Variable 9: last_new_job
+
+This variable is a factor that implicitly is a discrete nunmerical variable indicating the difference of years between previous and current job, if any. It has 6 levels: "1", "2", "3", "4", ">4" and "never", and a total of 423 NA's. 
+
+```{r}
+summary(data$last_new_job)
+barplot(table(data$last_new_job))
+```
+
+
+## Numerical Variables
+
+### Descriptive Analysis
+
+As far as the numerical variables are concerned, apart from verifying their correctness and validity, two additional questions must be answered. Is the variable normally distributed? Are there any univariate outliers between the observations?
+
+The former question is going to be answered with two approaches. First, graphically by plotting the histogram of each variable and adding on top the normal distribution that has the same mean and standard deviation. In second place, a Kolmogorov-Smirnov test (\texttt{ks.test}) to test the null hypothesis of the variable following a normal distribution against the alternative that it does not. Comparing a significance level with the p-value we will get a solid result.
+
+As for the latter question, the boxplot will be plotted together with the mild and extreme outlier thresholds following the theoretical expressions, and the index of the points that exceed the thresholds will be stored in a list, so that they can be later studied.
+
+A new column countOut will be appended to the data set, including the number of univariate outliers that that specific row contains.
+
+```{r}
+# Declare function to systematically analyse distribution of all numerical variables
+normality_check <- function(variable) {
+  var_name <- deparse(substitute(variable))
+  
+  hist(variable,main = paste(var_name,"histogram"),breaks=30,freq=F)
+  curve(dnorm(x,mean(variable),sd(variable)),add=T,col='red')
+  
+  return (ks.test(variable, "pnorm", mean=mean(variable), sd=sd(variable)))
+}
+```
+
+```{r}
+# Declare function for systematic univariate analysis of variables
+uv_outliers <- function(variable) {
+  stats <- summary(variable)
+  q1 <- stats[2]
+  q3 <- stats[5]
+  iqr <- q3-q1
+  severe_upper <- q3+3*iqr
+  mild_upper <- q3+1.5*iqr
+  severe_lower <- q1-3*iqr
+  mild_lower <- q1-1.5*iqr
+  
+  var_name <- deparse(substitute(variable)) # recovers input expression and converts into string to use it as boxplot title
+  boxplot(variable, main = paste(var_name, "boxplot"))
+  abline(h=severe_lower,col='red')
+  abline(h=severe_upper,col='red')
+  abline(h=mild_lower,col='blue')
+  abline(h=mild_upper,col='blue')
+  
+  idx_mild <- which(variable > mild_upper | variable < mild_lower); idx_mild
+  idx_severe <- which(variable > severe_upper | variable < severe_lower); idx_severe
+  
+  if (length(idx_severe) > 0) {
+    text(x = 1.1, variable[idx_severe], labels = idx_severe, col = 'red')}
+  # if (length(idx_mild) > 0) {
+  #  text(x = 0.9, variable[idx_mild], labels = idx_mild, col = 'blue')}
+  
+  return (list(idx_severe,idx_mild))
+}
+
+data$countOut<-0
+```
+
+#### Variable 10: city_development_index
+
+This variable represents the development index of the city, and it is a scaled measure. There are 17 mild and no severe outliers, and no NA's. From the inferential test, it is seen that the normality hypothesis is rejected, and it looks like normality cannot be reached through any transformation. 
+
+Apart from the analysis, a factor f.city_development_index classifying this index in groups using quantiles will be created to later evaluate its usefulness in the model. It seems to be balanced in the 1st and 2nd quantiles, while the 3rd exhibits much more observations than the 4th.
+
+```{r}
+summary(data$city_development_index)
+```
+
+```{r side-by-side1, fig.width=8, fig.height=4, fig.show='hold', out.width='49%'}
+normality_check(data$city_development_index) # rejects normality
+out_city <- uv_outliers(data$city_development_index) 
+length(out_city[[1]]); length(out_city[[2]])
+```
+
+```{r, include=F}
+data$countOut[Boxplot(data$city_development_index, id = list(n=Inf))] = data$countOut[Boxplot(data$city_development_index, id = list(n=Inf))] + 1
+```
+
+```{r}
+data$f.city_development_index <- cut(data$city_development_index,
+                                     breaks=quantile(data$city_development_index,
+                                                     probs=seq(0,1,by=0.25)),
+                                     labels=c('q1','q2','q3','q4'),
+                                     include.lowest=T)
+barplot(table(data$f.city_development_index))
+```
+
+
+#### Variable 11: training_hours
+
+This numerical variable represents the number of training hours of the candidate and it does not contain missing values either. It contains 984 mild outliers and 275 severe ones, all in the upper part of the spectrum. Nevertheless, from the histogram we are not able to conclude that these are errors, but a possibly correct tail of the distribution.
+
+Normality is rejected via the test, but a Box-Cox plot suggests a transformation might result useful. The optimal $\lambda$ is around 0, so a logarithm is tried out. The K-S test still rejects the hypothesis of normal distribution, and despite it looking much more Gaussian than before, the original variable will be kept.
+
+Following the process, a factor will be derived from this variable accounting for the quartile distribution of the numerical variable, and defined as f.training_hours. Looking at the barplot, it is shown that the categories are well-balanced.
+
+```{r}
+summary(data$training_hours)
+```
+
+```{r side-by-side2, fig.width=8, fig.height=4, fig.show='hold', out.width='49%'}
+normality_check(data$training_hours) 
+out_train <- uv_outliers(data$training_hours) 
+length(out_train[[1]]); length(out_train[[2]])
+```
+
+```{r, include=F}
+data$countOut[Boxplot(data$training_hours, id = list(n=Inf))] = data$countOut[Boxplot(data$training_hours, id = list(n=Inf))] + 1
+```
+
+```{r}
+MASS::boxcox(data$training_hours~1)
+data$training_hours_log <- log(data$training_hours)
+normality_check(data$training_hours_log) 
+```
+
+```{r}
+data$f.training_hours <- cut(data$training_hours,
+                             breaks=quantile(data$training_hours,
+                                             probs=seq(0,1,by=0.25)),
+                             labels=c('q1','q2','q3','q4'),
+                             include.lowest=T)
+barplot(table(data$f.training_hours))
+```
+
+#### Variable 12: enrollee_id
+
+Finally, this variable is the row identifier, as it was mentioned initially. It contains no missing, incorrect, or duplicate values. It will be left as it is and does not need to be further treated, since it will not be considered for the model either.
+
+### Data Quality Report
+
+Now that all variables have been explored, the general quality of the data set can be reported. In terms of missingness, all categorical variables contain missing values, and ranked from more NAs to less we have: company_type, company_size, gender, major_discipline, education_level, last_new_job, enrolled_university, and experience. When it comes to the outlier observations of the numeric variables, the one with more outliers is clearly training_hours, followed by city_development_index.
+
+If we take into account the structural errors that we have in the variables, we can see that we could find structural errors between variables major_discipline and education_level, as there were cases with an education level of High School or Primary School and with a type of major discipline assigned ('STEM', 'NO STEM') which is a logical inconsistency in the data. Moreover, there were cases with an eduaction level of Graduate and without a major discipline which is not consistent. 
+
+Regarding the structural errors found per individual, the analysis reveals the following distribution across the dataset of 19,109 observations: 14 individuals contain 4 structural errors, 2680 individuals contain 2 structural errors and 16415 individuals contain 0 structural errors. Consequently, given that the number of high-error cases (4 errors) is minimal, no action will be taken to filter these individuals at this stage of data preparation.
+
+As far as the individuals are concerned, outliers is a challenging issue to investigate, as there are only 2 numerical variables what could possibly be outlying values. The indicator variable highlights that there are 1001 observations with one univariate outliers, and the rest do not have any. However, the number of missing values has been computed and is an important aspect to tackle. Making use of the variable CountNA and calculating its mean across groups defined by all our categories, the following is found. The number of missing values tends to be higher for observations that: are non-binary gender or male in front of female; have no relevant experience; are enrolled in a full-time or part-time course; their level of education is primary or high school; their major is STEM-related fields; they work in a small company rather than in a large one and this company is from the public sector; they have never had another job; and their level of experience is little to none. More exactly and with numerical computations, the results are shown below. 
+
+
+```{r}
+table(data$countOut)
+table(data$countErrors)
+
+data$countNA <- rowSums(sapply(data[,c(1:12)],is.na))
+table(data$countNA)
+
+tapply(data$countNA,data$gender,mean)
+tapply(data$countNA,data$relevant_experience,mean)
+tapply(data$countNA,data$enrolled_university,mean)
+tapply(data$countNA,data$education_level,mean)
+tapply(data$countNA,data$major_discipline,mean)
+tapply(data$countNA,data$company_size,mean)
+tapply(data$countNA,data$company_type,mean)
+tapply(data$countNA,data$last_new_job,mean)
+tapply(data$countNA,data$experience,mean)
+
+```
+
+### Imputation
+
+First of all, and considering the aforementioned reasoning about the undefined categories and errors, we will proceed with the manual imputation of some specific cases.
+
+```{r}
+idx_no_company <- which(is.na(data$company_type) & is.na(data$company_size))
+length(idx_no_company)
+
+levels(data$company_size) <- c(levels(data$company_size), "undefined")
+levels(data$company_type) <- c(levels(data$company_type), "undefined")
+
+data$company_size[idx_no_company] <- "undefined"
+data$company_type[idx_no_company] <- "undefined"
+table(data$company_size,data$company_type)
+
+idx_no_gender <- which(is.na(data$gender))
+length(idx_no_gender)
+levels(data$gender) <- c(levels(data$gender),"undefined")
+data$gender[idx_no_gender] <- "undefined"
+table(data$gender)
+
+data$major_discipline[data$education_level %in% c('High School', 'Primary School')] <- 'No Major'
+data$major_discipline[idx_error_major] <- NA
+```
+
+Assuming that the missing values are MAR (missing at random) because they do not follow any distribution, we are going to impute the missing values.
+
+```{r}
+set.seed(081202) # el cumple d'algun mico
+
+vars_to_remove <- c(
+  "countNA",
+  "countOut",
+  "countErrors",
+  "f.city_development_index",
+  "training_hours_log",
+  "f.training_hours",
+  "f.mout"
+)
+
+data_imp <- data[ , !(names(data) %in% vars_to_remove)]
+
+predictorMatrix <- make.predictorMatrix(data_imp)
+predictorMatrix["target", ] <- 0     # target will not be imputed
+predictorMatrix[, "target"] <- 1     # but others CAN use it as predictor
+
+
+res.imp <- parlmice(data_imp,
+                    n.core = 2, n.imp.core = 1, 
+                    predictorMatrix = predictorMatrix, printFlag=F,
+                    m = 2, maxit = 2,
+                    seed = 081202)
+res.imp <- complete(res.imp)
+summary(res.imp)
+```
+
+#### Comparison and validation of imputed values
+
+From the new imputed values, it is possible to plot them next to our previous distributions for each variable. The results are the following, confirming that the imputation has been made correctly since the distributions have been maintained.
+
+```{r}
+cat_vars <- names(which(
+  sapply(data, is.factor) & sapply(data, function(x) any(is.na(x)))
+))
+cat_vars
+
+compare_plot <- function(varname) {
+  
+  before <- table(data[[varname]], useNA = "no")
+  after  <- table(res.imp[[varname]])
+  
+  # make sure both tables have same category order
+  all_levels <- union(names(before), names(after))
+  before <- before[all_levels]; before[is.na(before)] <- 0
+  after  <- after[all_levels];  after[is.na(after)]  <- 0
+  
+  counts <- rbind(before, after)
+  rownames(counts) <- c("Before", "After")
+  
+  barplot(
+    counts,
+    beside = TRUE,
+    col = c("steelblue", "firebrick"),
+    main = paste("Before vs After Imputation:", varname),
+    xlab = varname,
+    ylab = "Count",
+    legend = TRUE
+  )
+}
+```
+
+```{r}
+for (v in cat_vars) {
+  compare_plot(v)
+}
+
+data[,!(names(data) %in% vars_to_remove)] <- complete(res.imp)
+```
+
+# Multivariate outliers
+
+After the univariate study of distribution and outliers, the next step in the data preparation process is the multivariate outlier detection. The chosen method for that is the Mahalanobis distance, in which two distance will be computed: the robust and the classical. Multivariate outliers will be those observation whose distances are both higher than a cutoff. This cutoff is computed following the quantiles of a $\chi^2$, arbitrarily but always high enough so that only a residual set of observations are classified outliers. In this case the cutoff is set above the quantile 99.9%. 
+
+Selecting only the two numerical variables, calling the function \texttt{Moutlier} from the \texttt{chemometrics} library, we obtain the following results. Looking at the plot, there are no outstanding outliers. With the set cutoff, 287 out of the total observations are, representing a 1.5\%.
+
+```{r}
+numeric_df <- data[,c("city_development_index","training_hours")]
+res.mout <- Moutlier(numeric_df,quantile=0.999,plot=F)
+# res.mout$cutoff <- sqrt(qchisq(0.0001,4,lower.tail=FALSE)) # manually set cutoff 
+# We could also use the Mahalanobis default threshold
+
+par(mfrow = c(1,1))
+plot(res.mout$md,res.mout$rd,col="cyan",pch=19)
+abline(h=res.mout$cutoff,col="red")
+abline(v=res.mout$cutoff,col="red")
+text(res.mout$md,res.mout$rd,label=row.names(data),cex=0.5)
+
+idx_mout <- which(res.mout$md > res.mout$cutoff & res.mout$rd > res.mout$cutoff)
+length(idx_mout) 
+length(idx_mout)/nrow(data) * 100
+```
+
+After marking those multivariate outlying observations, the next step is to check what do they have in common. To do so, a factor indicating whether an observation is a multivariate outlier or not, and a categorical description is made to check associations with the numerical variables. Briefly, it is seen that these outliers are very poorly related to city_development_index but strongly influenced by training_hours, with multivariate outliers having a mean of 61.66 hours of training, thus being below the overall mean of 65.37, and in front of a 309.27 average training hours for non-outlying observations,   
+
+```{r}
+data$f.mout <- 0
+data$f.mout[idx_mout] <- 1
+data$f.mout <- factor(data$f.mout,labels=c("Yes","No"))
+
+catdes(data[,c(1:2,19)],3)
+```
+
+No further action is going to be taken, owing to the fact that observations do not look worrying and that we want to be as conservative as possible until the model is built and influential data and residuals are formally addressed.
+
+# Profiling
+
+## Target variable: target
+
+Target is the variable we want to predict with our final model. It is binary and their values are either 0 if the candidate is not looking for a job change, or 1 otherwise. In the 19109 observations, there are 14381 0's and 4777 1's. To evaluate in depth the associations between target and other variables, \texttt{condes} will be used. 
+
+```{r}
+table(data$target)
+barplot(table(data$target))
+res.con <- condes(data[,c(1:3,5:13,16,18)],3)
+```
+
+## Correlation with Exploratory Numerical Nariables
+
+Starting with the numerical variables, city_development_index is slightly negatively correlated with target (-0.34 correlation coefficient), while training_hours has a very low relation (-0.02). 
+
+```{r}
+res.con$quanti
+```
+
+## Association with Exploratory Categorical Variables
+
+Regarding the factors, all seem to be influential to target because of a p-value lower than significance levels, leading to rejecting the null hypothesis of target mean value being the same for all groups. Sorted by decreasing order of explained variance in percentage: the newly created factor f.city_development_index (11.58\%), the company type (6.1\%) and size (6\%), experience (3.28\%), enrolled_university (2.4\%), relevant_experience (1.65\%), education_level (0.9\%), last_new_job (0.7\%), gender (0.6\%), and major_discipline (0.3\%).
+
+If we delve into the categories, the following can be said. Having the intention to change the current job comes given mainly by lower city development index (first quartile); having undefined characteristics of their company; being enrolled in a full-time course; having none, low, or very low, relevant experience; and are licensed in a major in a STEM subject. No clear pattern is seen for education level and last new job, despite being influential because of the null hypothesis of no significance rejection. 
+
+On the other hand, candidates less likely to look for a job change are those living in cities with a high development index (outside of the 1st quartile); having worked for a lot of years, belonging to a funded start-up or private limited company; not being currently enrolled in any course; and not having STEM-related studies.
+
+In summary, a job change is motivated by living in low development cities, having low experience, or missing company information. In contrast, strong experience, stable employment, and developed cities strongly decrease the chance of wanting a carreer change.
+
+```{r}
+res.con$quali
+res.con$category
+```
+
+# Logistic Regression Model
+
+## Numerical Variables Implementation
+
+```{r}
+# set.seed(081202)
+
+trainIndex <- sample(1:nrow(data),round(0.8*nrow(data),dig=0))
+df_train <- data[trainIndex, ]
+df_test  <- data[-trainIndex, ]
+
+df_train_backup <- df_train
+```
+
+In order to follow the suggested methodological approach, the first model to evaluate is the one composed only by the two numerical variables at our disposal: training_hours and city_development_index. From the summary of the model, looking at the p-values to assess significance of each coefficient, we see that p-value for training_hours is 0.045, which happens to be above a significance threshold of 1\% but below the 5\%. This variable will be kept in the model, with very low coefficient, together with city_development_index, whose coefficient estimate is -5.95, and an intercept of 3.76. Besides, using the marginal model plots to compare, it is seen that the dashed blue line seems to have a cubic nature because of the inflection point, therefore we will implement the third degree polynomial effect.
+
+```{r}
+m1 <- glm(target ~ training_hours + city_development_index, 
+          data = df_train, family = binomial)
+summary(m1)
+marginalModelPlots(m1)
+```
+
+After the implementation of the cubic effect, the summary shows that all coefficients result significant to the model. Also, the linear predictor also fits better the data as seen in the marginal model plots. Therefore, the effect will be kept and we can conduct a test to check whether the implementation of it is worth it in terms of analysis of variance, as the two models until now are nested. The null hypothesis of equivalent models is rejected at a 5\% significance level, and thus the new model is better.
+
+```{r}
+m2 <- glm(target ~ poly(city_development_index,3) + training_hours, 
+          data = df_train, family = binomial)
+summary(m2)
+marginalModelPlots(m2)
+
+m2_no_training <- glm(target ~ poly(city_development_index,3), 
+                      data = df_train, family = binomial)
+
+anova(m2_no_training, m2)
+BIC(m1, m2)
+```
+
+To further understand the influence of each quantitative variable, the \texttt{allEffects} plots can be used. There is a clear negative relation between city_development_index and target; meaning as the index increases, the probabilty of looking for a job change drops drastically. Around 0.5, the probability of wanting a job change can be interpreted to be above 60\%, whereas around 0.9 development index leads to roughly a 10\%. As for training_hours, there is a slight negative correlation with target, with its influence being much smaller, as going from 0 to 300 hours only changes the target predictions from 15\% to 12\%. 
+
+```{r}
+plot(allEffects(m2))
+```
+
+### Residual Analysis
+
+Once the model with numerical variables only has been built, it is appropriate to conduct the residual analysis. The goal is to evaluate the a priori influential points and outliers using studentized residuals and hat values. Additionally, the Cook's Distance is utilized to measure the influence of each observation. This metric quantifies how much the model coefficients would change if a specific observation was removed. Observations with values much greater than the rest or that do not belong to the continuous distribution of points are to be marked as potentially influential. 
+
+First of all, studentized residuals, which account for both Pearson and Deviance residuals, together with the leverage or hat values, are checked. Since there is no clear threshold for studentized residuals and we see no unusual points are observed, no further action will be taken apart from storing the index of the detected outliers. In the \texttt{residualPlots}, we observe no unusual patterns despite the line not being close to the horizontal optimal shape.
+
+```{r}
+idx_rst_outl <- Boxplot(rstudent(m2))
+residualPlots(m2)
+```
+
+As for the leverage, different cut-offs related to the mean value can be used. Only observations with a large leverage will be marked as a priori influential. In this case, the cut-off is chosen to be 12 times the average hat value, marking 49 points.
+
+```{r}
+# influenceIndexPlot(m2, vars=c("Cook", "hat"), id.n=5)
+
+hat_vals <- hatvalues(m2)
+hat_mean <- mean(hat_vals)
+
+# plot(hat_vals,rstudent(m2))
+# abline(h = c(-3, 3), col = "red", lty = 2) # residual cutoffs
+# abline(v = c(10*hat_mean), col = "blue", lty = 2) # leverage cutoffs
+# text(hatvalues(m2),rstudent(m2), labels = 1:nrow(df_train),pos=3,cex=0.7)
+
+idx_hat_outl_bp <- Boxplot(hat_vals)
+abline(h=12*hat_mean,col='red')
+
+idx_hat_outl <- which(hat_vals > 12 * hat_mean)
+length(idx_hat_outl)
+```
+
+Lastly, Cook's distance is to be checked, which is going to indicate the most a posteriori influential points. An arbitrary cut-off is set to remove the 13 observations with the largest distance. Repeating the training process of the model but excluding these aforementioned observations, we address if the model fitness has increased via the Bayesian Information Criteria (BIC). Comparing the summaries, BIC decreases from 15434.93 to 15411.29 when removing this observations and thus exhibiting an enhancement in the accuracy.
+
+```{r}
+cooks_dist <- cooks.distance(m2)
+idx_cooks_outl <- which(cooks_dist>0.003)
+length(idx_cooks_outl)
+
+idx_cooks_outl_bp <- Boxplot(cooks_dist)
+abline(h=0.003,col='red')
+```
+
+```{r}
+df_train <- df_train[-idx_cooks_outl,]
+
+m2_1 <- glm(target ~ poly(city_development_index,3), 
+            data = df_train, family = binomial)
+
+BIC(m2,m2_1)
+```
+
+## Factor Variables Implementation
+
+Next, the factors are incorporated into the previous model, which originally only included numerical variables, even adding the factorized versions of city_development_index and training_hours. Using the \texttt{step} function, an automatic backward selection process is executed to optimize the AIC. 
+
+However, it is observed that the suggested optimal model simultaneously contains the factor of city_development_index and its polynomial of degree 3. Therefore, the BIC of each option is evaluated, resulting in a notably lower value for the model containing the polynomial (14413.72).
+
+Finally, examining the coefficients, it is noted that those corresponding to company_type have high p-values, which indicates that said category is not significant, and also there is multicollinearity. Thus, it is removed and \texttt{anova} is run to reject the null hypothesis of equal models. The model's VIF is analyzed again, and it is observed that all coefficients have values very close to 1, which is a positive result. This final model including interactions gives a BIC of 14377.93.
+
+
+```{r}
+m3 <- glm(target ~ poly(city_development_index,3) + training_hours
+          + company_size + company_type + gender + 
+            relevant_experience + enrolled_university + education_level + 
+            experience + last_new_job + 
+            f.training_hours + f.city_development_index, 
+          data = df_train, family = binomial)
+summary(m3)
+
+m3_1 <- glm(target ~ training_hours + company_size +
+    company_type + relevant_experience + enrolled_university +
+    education_level + experience + last_new_job +
+    f.city_development_index,data = df_train, family = binomial)
+
+m3_2 <- glm(target ~ poly(city_development_index, 3) + training_hours + company_size +
+    company_type + relevant_experience + enrolled_university +
+    education_level + experience + last_new_job
+    ,data = df_train, family = binomial)
+
+BIC(m3_1, m3_2)
+vif(m3_2)
+
+m3_3 <- glm(target ~ poly(city_development_index, 3) + training_hours + company_size +
+    relevant_experience + enrolled_university +
+    education_level + experience + last_new_job,
+    data = df_train, family = binomial)
+
+summary(m3_3)
+anova(m3_3,m3_2)
+BIC(m3_3, m3_2)
+vif(m3_3)
+```
+
+Additionally, besides the company_type variable that was removed from the model, there are other variables that have non-significant categories. Therefore, a re-grouping is performed for the categories of the variables new_last_new_job, company_size, and new_experience. The model is run again, obtaining a slightly lower BIC (of 14313.79) and all coefficients becoming significant.
+
+```{r}
+df_train$new_last_new_job <- factor(df_train$last_new_job,
+                                levels=c(">4","1","2","3","4","never"),
+                                labels=c(">0",">0",">0",">0",">0","never")) 
+
+df_train$new_company_size <- factor(
+  df_train$company_size,
+  levels=c("Small","Medium","Large","Very Large","undefined"),
+  labels=c("Small-Large","Small-Large","Small-Large","Very Large","undefined"))
+
+df_train$new_experience <- factor(
+  df_train$experience,
+  levels=c("None","Very Low","Low","Medium","High","Very High"),
+  labels=c("None-Low","None-Low","None-Low","Medium","High","Very High"))
+
+df_test$new_last_new_job <- factor(df_test$last_new_job,
+                                levels=c(">4","1","2","3","4","never"),
+                                labels=c(">0",">0",">0",">0",">0","never")) 
+df_test$new_company_size <- factor(
+  df_test$company_size,
+  levels=c("Small","Medium","Large","Very Large","undefined"),
+  labels=c("Small-Large","Small-Large","Small-Large","Very Large","undefined"))
+df_test$new_experience <- factor(
+  df_test$experience,
+  levels=c("None","Very Low","Low","Medium","High","Very High"),
+  labels=c("None-Low","None-Low","None-Low","Medium","High","Very High"))
+
+m4 <- glm(target ~ poly(city_development_index, 3) + training_hours + new_company_size +
+    relevant_experience + enrolled_university +
+    education_level + new_experience + new_last_new_job,
+    data = df_train, family = binomial)
+
+BIC(m4,m3_3)
+summary(m4)
+```
+
+### Residual Analysis
+
+Next, and similarly to what has been carried out before, a residual analysis may be conducted. 
+
+No outliers regarding the studentized residuals are found, and with an adapted leverage threshold (9.5 times the mean), 5 points are marked. In total, 11 points are removed due to being extremely influential, indicated by their Cook's distance. This results in a decrease in the BIC when the model is re-executed, from 14313.79 to 14253.82.
+
+```{r}
+idx_rst_outl <- Boxplot(rstudent(m3_3))
+
+hat_vals <- hatvalues(m3_3)
+hat_mean <- mean(hat_vals)
+
+idx_hat_outl_bp <- Boxplot(hat_vals)
+abline(h = 9.5*hat_mean, col='red')
+
+idx_hat_outl <- which(hat_vals > 9.5 * hat_mean)
+length(idx_hat_outl)
+```
+
+
+```{r}
+cooks_dist <- cooks.distance(m3_3)
+idx_cooks_outl <- which(cooks_dist>0.0015)
+length(idx_cooks_outl)
+
+idx_cooks_outl_bp <- Boxplot(cooks_dist)
+abline(h=0.0015,col='red')
+```
+
+```{r}
+df_train <- df_train[-idx_cooks_outl,]
+
+m4_1 <- glm(formula = target ~ poly(city_development_index, 3) + training_hours + 
+    new_company_size + relevant_experience + enrolled_university + 
+    education_level + new_experience + new_last_new_job, family = binomial, 
+    data = df_train)
+
+BIC(m4_1,m4)
+```
+
+## Interactions Implementation
+
+Finally, interactions are incorporated to the model. Given that the BIC is being used as the primary metric, its logarithmic component heavily penalizes the inclusion of complex terms. Consequently, only two interactions were added to our model that successfully contributed to lowering the BIC: poly(city_development_index, 3):new_company_size and new_company_size:new_last_new_job. This point has been reached after exhaustive study of the coefficient significance of each interaction, the usage of the BIC metric, and anova tests to check whether models were enhanced when adding interactions individually. At the end, the resulting BIC is 14061.14.
+
+```{r}
+m5 <- glm(formula = target ~ (poly(city_development_index, 3) + training_hours + 
+    new_company_size + relevant_experience + enrolled_university + 
+    education_level + new_experience + new_last_new_job)^2, family = binomial, 
+    data = df_train)
+
+# step(m5,direction="backward",k=log(nrow(df_train)),trace=1) 
+m5_step_BIC <- glm(target ~ poly(city_development_index, 3) + new_company_size +
+    relevant_experience + enrolled_university + education_level +
+    new_last_new_job + poly(city_development_index, 3):new_company_size,
+    data=df_train,
+    family=binomial)
+
+m5_step_BIC_2 <- glm(target ~ poly(city_development_index, 3) + new_company_size + 
+    relevant_experience + enrolled_university + education_level + 
+    new_last_new_job + poly(city_development_index, 3):new_company_size + 
+    new_company_size:new_last_new_job, family = binomial, data = df_train)
+summary(m5_step_BIC_2)
+
+BIC(m5_step_BIC,m5_step_BIC_2)
+
+# step(m5,direction="backward",trace=1)
+m5_step_AIC <- glm(target ~ poly(city_development_index, 3) + training_hours + new_company_size +
+    relevant_experience + enrolled_university + education_level +
+    new_experience + new_last_new_job + poly(city_development_index,
+    3):new_company_size + poly(city_development_index, 3):relevant_experience +
+    poly(city_development_index, 3):education_level + poly(city_development_index,
+    3):new_last_new_job + new_company_size:relevant_experience +
+    new_company_size:education_level + new_company_size:new_last_new_job +
+    relevant_experience:enrolled_university + education_level:new_last_new_job +
+    new_experience:new_last_new_job,
+    data = df_train,
+    family = binomial)
+```
+
+### Residual Analysis
+
+We repeat the process of elimination of influential points, performing enough iterations to see a significant difference in fitness but still be as conservative as possible. Initially, 8 a priori influential points are stored above a threshold of 20 times the hat value mean, and no studentized residual outliers are even seen at any point. After the first iteration, BIC drops from 14061.14 to 14054.13, and in the second it goes down to 14039.70, to 14033.12	in the third, and 14029.16 in the fourth.  
+
+In the final review, the diagnosis of the Cook's distance (shown in the boxplot) revealed a homogeneous distribution, without clear outliers. Therefore, it is decided to finalize the influential data cleaning and the iterative process is considered finished.
+
+```{r}
+mBest <- m5_step_BIC_2
+
+idx_rst_outl <- Boxplot(rstudent(mBest))
+
+hat_vals <- hatvalues(mBest)
+hat_mean <- mean(hat_vals)
+idx_hat_outl_bp <- Boxplot(hat_vals)
+abline(h=20*hat_mean,col='red')
+idx_hat_outl <- which(hat_vals > 20*hat_mean)
+length(idx_hat_outl)
+
+cooks_dist_1 <- cooks.distance(mBest)
+idx_cooks_outl_1 <- which(cooks_dist_1>0.05)
+length(idx_cooks_outl_1)
+idx_cooks_outl_bp_1 <- Boxplot(cooks_dist_1)
+abline(h=0.05,col='red')
+```
+
+```{r}
+df_train <- df_train[-idx_cooks_outl_1,]
+mBest_1 <- glm(mBest$formula,data=df_train,family=binomial)
+BIC(mBest_1,mBest)
+```
+
+
+```{r}
+cooks_dist_2 <- cooks.distance(mBest_1)
+idx_cooks_outl_2 <- which(cooks_dist_2>0.005)
+length(idx_cooks_outl_2)
+idx_cooks_outl_bp_2 <- Boxplot(cooks_dist_2)
+abline(h=0.005,col='red')
+
+df_train <- df_train[-unique(idx_cooks_outl_2),]
+mBest_2 <- glm(mBest$formula,data=df_train,family=binomial)
+BIC(mBest_2,mBest)
+```
+
+```{r}
+cooks_dist_3 <- cooks.distance(mBest_2)
+idx_cooks_outl_3 <- which(cooks_dist_2>0.0035)
+length(idx_cooks_outl_3)
+idx_cooks_outl_bp_3 <- Boxplot(cooks_dist_3)
+abline(h=0.0035,col='red')
+
+df_train <- df_train[-unique(idx_cooks_outl_3),]
+mBest_3 <- glm(mBest$formula,data=df_train,family=binomial)
+BIC(mBest_3,mBest)
+```
+
+```{r}
+cooks_dist_4 <- cooks.distance(mBest_3)
+idx_cooks_outl_4 <- which(cooks_dist_3>0.0033)
+length(idx_cooks_outl_4)
+idx_cooks_outl_bp_4 <- Boxplot(cooks_dist_4)
+abline(h=0.0033,col='red')
+
+df_train <- df_train[-unique(idx_cooks_outl_4),]
+mBest_4 <- glm(mBest$formula,data=df_train,family=binomial)
+BIC(mBest_4,mBest)
+
+mFinal <- mBest_4
+```
+
+## Goodness of Fit and Model Interpretation 
+
+### Final Model Detailed Interpretation
+
+The final model reveals the most influential variables for the target prediction. The most contrary factors to looking for a job change are the city development index primarily, having the strongest negative coefficient for its 1st degree term; followed by having a low education level of primary or high school; and a lack of university enrollment. On the other hand, people more prone to departure of the current job are characterized by, in decreasing order, being employed by a company of undefined size, having no relevant prior experience, and belonging to a very large company. As for the interactions, the most significant one is between the development index of the city and the company size, which is very negatively related to the target.
+
+```{r}
+mFinal$formula
+summary(mFinal)
+```
+
+The analysis of the Odds Ratios highlights the most influential variables on the likelihood of a candidate seeking a job change. First, company size has a notable effect: working in a very large company increases the probability of seeking a change by 28.5\%, while those in companies of undefined size have an almost fivefold higher probability (a 477\% increase) compared to the reference category of determined small-to-large companies.
+
+Prior experience is also crucial, as candidates with no relevant experience are 44\% more likely to change jobs. 
+
+Education level as well shows a protective effect. Individuals with primary education, high school, Master's, and PhD, have a significantly lower probability of seeking a change, with reductions of 76.2\%, 54.7\%, 12.5\% and 21.7\%, respectively, with respect to the base category of being just a graduate.
+
+Regarding university enrollment, candidates who are not enrolled show a 30.4\% lower probability of seeking a job change, while those enrolled in part-time courses also exhibit a moderate reduction of 17.3\% compared to the base level of being enrolled in a full-time course.
+
+Finally, the city development index, although its effect is non-linear, has its first polynomial term indicating that a higher city development index is strongly associated with candidates not seeking a job change. In other words, the index acts against the probability of changing jobs.
+
+
+```{r}
+odds_table <- cbind(
+  odds = exp(coef(mFinal)),
+  IC_low = exp(confint(mFinal))[,1],
+  IC_high = exp(confint(mFinal))[,2],
+  p_value = summary(mFinal)$coefficients[,4]
+)
+
+round(odds_table, 3)
+```
+
+### Model Evaluation
+
+Once the final model formula is optimized and used to train a model without unnecessary influential data, its fitness to the training and test samples can be further assessed using different metrics than until now. Regarding the classification performance, the metrics used for assessment will be the following:
+
+\begin{itemize}
+
+  \item Confusion Matrix. Using a 0.5 probability threshold, the confusion matrix helps at comparing predicted values against the actual target values. From it, true positives (TP), true negatives (TN), false positives (FP), and false negatives (FN), are retrieved. 
+  \item Accuracy. Proportion of total correct predictions (TP, TN) over the total number of cases.
+  \item Precision. Proportion of positive-labeled (TP, FP) cases that turned out to be positive (TP).
+  \item Recall or sensitivity. Proportion of how many actual positive cases (TP, FN) the model is able to predict correctly (TP).
+  \item Specificity. Proportion of observed negative outcomes (TN, FP) predicted to be negative (TN).
+  \item F1-Score. Harmonic mean of precision and recall. By making this quantity the maximum, the balance between precision and recall is enhanced.
+  
+\end{itemize}
+
+As for the predictive power assessment, we will rely on:
+
+\begin{itemize}
+
+  \item Receiver Operating Characteristic (ROC) Curve. Plot of the True Positive Rate (recall, sensitivity, or TPR) against the False Positive Rate (1 - specificity, or FPR). The rapidly it rises towards the upper-right hand corner of the graph, the better the model performs.
+  \item Area Under the Curve (AUC). Scalar value representing the overall performance, given by the area under the ROC Curve. The higher, the better performance.
+
+\end{itemize}
+
+Finally, additional goodness of fit measures and tests might also be used:
+
+\begin{itemize}
+
+  \item Pseudo-R$^2$. Estimation of the model's explanatory power, similar to the R$^2$ in linear regression.
+  \item Hosmer-Lemeshow Test. Statistical test where the null hypothesis H$_0$ is that the model fits the data well.
+
+\end{itemize}
+
+Let us also define our positive and negative outcomes. A value of target equal to 1 is the positive case, displayed by candidates who are indeed looking for a job change, whereas target being 0 tells us the candidate is not looking for a job change.
+
+#### Training Sample
+
+To begin with, the training sample is assessed. Note that the construction of the confusion matrix is as follows: rows dictate the predicted values (row 1 = predicted 0, row 2 = predicted 1), and columns indicate the actual values of target (column 1 = actual 0, column 2 = actual 1). Therefore, the model correctly predicts 10567 negative outcomes (TN), 1321 positive outcomes (TP); and incorrectly predicts 2480 actual positive outcomes assigning it a 0 (FN), and 924 which are actually 0 but predicted as 1 (FP). 
+
+Some metrics can be extracted from these results. Overall, the model is correct a 77.7\% of the time (accuracy). It has a specificity of 92\%, therefore most of the candidates that do not want a job change are well identified. The resulting precision of the model is 58.8\%, yielding to only a few more than half of the candidates predicted to be looking for a job change actually looking for a job change.
+
+The weakest point of the model is its sensitivity or recall, as it only catches a 34.8\% of the people who are actually looking for a job change (target = 1), and most people seeking a job change are missed. If we looked at the F1-Score, the harmonic mean between precision and recall, it turns out to be low too (43.7\%). In global, the built model will mainly fail to identify a large proportion of individuals who are actually interested in changing jobs, possibly missing available talent by being too conservative. 
+
+```{r}
+target_prob <- mFinal$fit # predicted probabilities
+target_pred <- ifelse(target_prob<0.5,0,1) # predicted probabilities to binary outcome
+tt <- table(target_pred,df_train$target); tt # confusion matrix for 0.5 threshold
+
+predpar <- factor(target_pred,labels=c("Pred.0","Pred.1"))
+obspar <- factor(df_train$target,labels=c("Pred.0","Pred.1"))
+caret::confusionMatrix( predpar, obspar, positive="Pred.1")
+
+accuracy <- sum(diag(table(target_pred,df_train$target)))/(dim(df_train)[1]); accuracy
+specificity <- tt[1,1]/(tt[1,1] +tt[2,1]); specificity
+precision <- tt[2,2]/(tt[2,2] +tt[2,1]); precision
+recall <- tt[2,2]/(tt[2,2] +tt[1,2] ); recall
+f1 <- 2*((precision*recall)/(precision+recall)); f1
+```
+
+Finally, we may want to evaluate the predictive power of the model. To do so, the ROC curve and the AUC value will be used. Visually, it is seen that the ROC curve actually grows rapidly above the 1-sloped line, meaning the TPR grows much faster than the FPR. Its area turns out to be 0.789, which tells us the model estimations are within the good and very good interval. Furthermore, the minimum of the error rate (ER) when plotted against the cut-off seems to be around 0.4, suggesting the cut-off of 0.5 does not result in the most correct predictions and may also reflect in an improvement in the confusion matrix analysis.
+
+```{r}
+dataTarget<-prediction(predict(mFinal,type="response"),df_train$target)
+par(mfrow=c(1,2))
+plot(performance(dataTarget,"err"))
+plot(performance(dataTarget,"tpr","fpr"))
+abline(0,1,lty=2)
+
+cvAUC::AUC(predict(mFinal,type="response"),df_train$target)
+```
+
+If we changed this threshold to 0.4 because of the exposed reasons, the results would be the following. Accuracy increases to 78.2\%, precision lowers to 55.9\%, specificity to 84.7\%, and recall increases to 58.4\%. Lastly, the F1-Score increases to 57.1\%, showing a significant improvement with respect to the previous analysis, and showing a better balance between negative and positive predictions, despite still being lower than one would desire. 
+
+```{r}
+target_prob <- mFinal$fit 
+target_pred <- ifelse(target_prob<0.4,0,1) # THRESHOLD 0.4
+tt <- table(target_pred,df_train$target); tt 
+
+predpar <- factor(target_pred,labels=c("Pred.0","Pred.1"))
+obspar <- factor(df_train$target,labels=c("Pred.0","Pred.1"))
+caret::confusionMatrix( predpar, obspar, positive="Pred.1")
+
+accuracy <- sum(diag(table(target_pred,df_train$target)))/(dim(df_train)[1]); accuracy
+specificity <- tt[1,1]/(tt[1,1] +tt[2,1]); specificity
+precision <- tt[2,2]/(tt[2,2] +tt[2,1] ); precision
+recall <- tt[2,2]/(tt[2,2] +tt[1,2] ); recall
+f1 <- 2*((precision*recall)/(precision+recall)); f1
+```
+
+#### Testing Sample
+
+Ultimately, the test sample is to be evaluated. To this sample we have not performed any modifications to the model, therefore it can be used to check the behavior of the model when exposing it to data it has never seen before. Thus, the \texttt{predict} function has to be used on the model and on the new data.
+
+Following the same steps as before, first the confusion matrix is studied. The model leads to 2620 TN, 350 TP, 606 FN, and 256 FP. Accuracy is of 77.5\%, being slightly higher than for the previous sample, as well as a 91.1\% specificity. The same happens with precision (57.8\%), and recall (36.6\%). Consequently, the F1-Score decreases to 44.8\%. Overall, this is an insight on how the model acts a notably similar than with the training sample, so we have not over-fitted it during the training.
+
+```{r}
+target_prob <- predict(mFinal, newdata=df_test, type="response") 
+target_pred <- ifelse(target_prob<0.5,0,1) 
+tt <- table(target_pred,df_test$target); tt 
+
+predpar <- factor(target_pred,labels=c("Pred.0","Pred.1"))
+obspar <- factor(df_test$target,labels=c("Pred.0","Pred.1"))
+caret::confusionMatrix( predpar, obspar, positive="Pred.1")
+
+accuracy <- sum(diag(table(target_pred,df_test$target)))/(dim(df_test)[1]); accuracy
+specificity <- tt[1,1]/(tt[1,1] +tt[2,1]); specificity
+precision <- tt[2,2]/(tt[2,2] +tt[2,1] ); precision
+recall <- tt[2,2]/(tt[2,2] +tt[1,2] ); recall
+f1 <- 2*((precision*recall)/(precision+recall)); f1
+```
+
+Undoubtedly, the model is highlighted again as a good predictor of candidates who are not looking for job changes, but lacking good performance at segmenting observations that actually would be keen on leaving their current company and joining the interested part. Nevertheless, this flaw can be partially explained to us setting the threshold at 0.5, which might be too high. It is necessary to take into account that the target variable is not well balanced, as it has a 75.07\% of negative and a 24.93\% of positive responses. Owing to that fact, it is unsurprising the model is much better at predicting negatives than positives.
+
+
+```{r}
+prop.table(table(data$target))
+prop.table(table(df_train$target))
+prop.table(table(df_test$target))
+```
+
+Computing the PseudoR$^2$ values, these are also indicators of a not very high percentage of variance explanation, since all quantities are below the 40\%. The p-value of the the Hosmer-Lemeshow test leads to reject the hypothesis of good fitness of the model to the data. Thus, we can not conclude the model is well fitted.
+
+```{r}
+PseudoR2(mFinal,which='all')
+hoslem.test(df_test$target,target_prob) # p-value <<< means poor fit
+```
+
+Through the last two metrics, the model will be again assessed. No clear defects are seen in the ROC curve, as it still grows rapidly to the upper-left corner, and an AUC value of 0.793 leads to think the model behaves from good to very good.
+
+```{r}
+dataTarget<-prediction(target_prob,df_test$target)
+par(mfrow=c(1,2))
+plot(performance(dataTarget,"err"))
+plot(performance(dataTarget,"tpr","fpr"))
+abline(0,1,lty=2)
+
+cvAUC::AUC(target_prob,df_test$target)
+```
+
+As done in the training sample, the threshold can be moved down to 0.4 according to the minimum found in the error rate curve. Doing so, specificity and precision lower to 84.1\%, and 55.0\%, respectively; and accuracy and recall increase to 77.7\% and 58.5\%. F1-Score is updated to 56.7\%, which is much better regarding the interests of the company. Using this threshold, the trade-off between capturing better the actual candidates who would like to join the company and wasting slightly more resources on people who will not want to, is definitely worth for the business.
+
+```{r}
+target_prob <- predict(mFinal, newdata=df_test, type="response") 
+target_pred <- ifelse(target_prob<0.4,0,1) # THRESHOLD 0.4
+tt <- table(target_pred,df_test$target); tt 
+
+predpar <- factor(target_pred,labels=c("Pred.0","Pred.1"))
+obspar <- factor(df_test$target,labels=c("Pred.0","Pred.1"))
+caret::confusionMatrix( predpar, obspar, positive="Pred.1")
+
+accuracy <- sum(diag(table(target_pred,df_test$target)))/(dim(df_test)[1]); accuracy
+specificity <- tt[1,1]/(tt[1,1] +tt[2,1]); specificity
+precision <- tt[2,2]/(tt[2,2] +tt[2,1] ); precision
+recall <- tt[2,2]/(tt[2,2] +tt[1,2] ); recall
+f1 <- 2*((precision*recall)/(precision+recall)); f1
+```
+
+#### Naive Model Comparison
+
+At the sight of these not very positive metrics, a comparison can be made with the naive model to check whether we have actually enhanced the results than if we had used the most simple model that exists. Do note that metric results are independent of whether we use training or test sample, and that the confusion matrix does not have a second row, as the model is only able to predict a single value. 
+
+The cut-off dependence is fully related to the proportion of 0's in the data set.That is due to the unbalanced data set, which has much more 0's than 1's (approximately ~75\%). Consequently, the model never predicts a target equal to 1 if the cut-off is set at a value larger than $1 - 0.75 = 0.25$. For this case, TN are in the first column, and FN in the second column. If we chose a cut-off lower than 0.25, all target predictions would be 1, and thus the confusion matrix will have FP in the first column and TP in the second column.
+
+For the comparison with the train and test sample results, we will set the threshold to 0.4, so we find ourselves in the first aforementioned case. The only useful insight to extract from it is that the accuracy is of 75.16\%, which happens to be precisely the proportion of 0's in the target variable for the training sample. For this model and set cut-off, recall is 0, as no positive cases are predicted; specificity is 1, as all negative cases are caught; and precision and F1-Score cannot be defined because of lack of positive predictions. What can be said, subsequently, is that the constructed and suggested model offers a better overall accuracy than the naive model.
+
+```{r}
+m0 <- glm(target ~ 1, data = df_train, family = binomial)
+
+target_prob0 <- m0$fit 
+target_pred0 <- ifelse(target_prob0<0.1,0,1) 
+tt0 <- table(target_pred0,df_train$target)
+tt0 <- rbind(tt0, "1" = c(0, 0)); 
+tt0
+accuracy0 <- sum(diag(table(target_pred0,df_train$target)))/(dim(df_train)[1]); accuracy0
+specificity0 <- tt0[1,1]/(tt0[1,1] +tt0[2,1]); specificity0
+precision0 <- tt0[2,2]/(tt0[2,2] +tt0[2,1] ); precision0
+recall0 <- tt0[2,2]/(tt0[2,2] +tt0[1,2] ); recall0
+f10 <- 2*((precision0*recall0)/(precision0+recall0)); f10
+```
+
+# Conclusion
+
+Developing this predictive model for candidate job-seeking behavior reveals very insightful results. The decision of each person is mainly driven by demographic, educational and professional factors, highlighting the positive influence of the city development index on a person to look for a job change, together with responses that miss company information and have little professional experience. To reach this conclusion, data has been cleaned, transformed, and filtered, to be used for the model detailing. Through an intense process, moving from basic numerical transformations to the final inclusion of interactions among variables, and removing the most influential data to avoid over-fitting to those, a very significant reduction in the Bayesian Information Criteria and an increase of fitness of data has been achieved.
+
+While the model is very robust, solid, and conservative, showing an AUC of 0.794, an accuracy of 77.7\% and a specificity of 84.1\% on the testing sample, it also highlights an implicit challenge in the data set. The target variable is heavily unbalanced, which makes the model much better at predicting negative cases than positive ones, flagged by F1-Score of 56.7\%. The model results could be further enhanced if training it with a more balanced data set, and properly adjusting the cut-off to the minimum error rate point. This conservative behavior leads to possibly missing potential job change-seeking candidates while identifying stable employees with a very high precision. 
